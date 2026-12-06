@@ -12,7 +12,7 @@ const manifest = {
     ],
     help: { directory: 'help' },
     repository: { url: 'https://github.com/tinycld/google-takeout-import' },
-    peerVersions: { '@tinycld/core': '>=0.12.0 <0.13.0' },
+    peerVersions: { '@tinycld/core': '>=0.13.0 <0.14.0' },
 }
 
 export default manifest
