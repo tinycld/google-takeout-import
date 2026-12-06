@@ -19,7 +19,7 @@ order: 10
 1. In TinyCld, open **Settings → Import from Google**.
 2. Click **Select Takeout files** and pick **every part** of the export at once. The file picker allows multi-select; a part you leave out is simply not imported. The steps at the top of the screen — **Choose files**, **Pick services**, **Import** — show where you are.
 3. The screen shows **Reading your files…** while it reads the archives. Nothing is written yet.
-4. When reading finishes you see how many files you picked and their total size, then one row per service — **Mail**, **Calendar**, **Contacts**, **Drive** — each with a toggle and a count of what was found (for example *412 contacts* or *18,203 messages*). A row is greyed out with the reason when you cannot import it: *Not in these files*, *Not installed on this server*, or *Set up a mailbox first*.
+4. When reading finishes you see how many files the archives hold (folders and Google's small `-metadata.json` files included) and their total size when unzipped, then one row per service — **Mail**, **Calendar**, **Contacts**, **Drive** — each with a toggle and a count of what was found (for example *412 contacts* or *18,203 messages*). A row is greyed out with the reason when you cannot import it: *Not in these files*, *Not installed on this server*, or *Set up a mailbox first*.
 5. Turn off any service you don't want to bring in, then click **Start import**. Use **Change files** to pick a different set of archives instead.
 
 To import mail, you need a mailbox first. If the screen says *This export has mail, but you have no mailbox*, create or join one in [Settings → Mailboxes](help://mail:mailboxes), then come back — the Mail row becomes available without re-selecting the files.
@@ -30,9 +30,9 @@ Each service you started gets its own row: *Reading archive…* while the archiv
 
 Keep the tab or app open until you see **Import complete**. The import runs in your browser or app, not on the server, so closing it stops the import. Large mail exports can take a while; you can keep using other tabs.
 
-An item that fails to import does not stop the import. The row shows *N items failed — show details*; click it to see what went wrong for the first 20 items. The list also names everything in the export that could not be read — for example a calendar event with no start time, an empty contact card, or a mail attachment that could not be decoded (the message itself still imports). Nothing in the export is left out without appearing in this list.
+An item that fails to import does not stop the import. The row shows *N items failed — show details*; click it to see what went wrong for the first 20 items. The list also names everything in the export that could not be read — for example a calendar event with no start time, an empty contact card, or a mail attachment that could not be decoded (the message itself still imports). Some parts of a mail message are left out without appearing in this list: images placed inside the message body, parts that are neither text nor an attachment, damaged parts (an attachment too), and extra copies of the body text after the first plain-text and the last HTML version.
 
-Click **Cancel import** to stop early. The button reads **Canceling…** until the item currently being written finishes; everything imported up to that point stays in TinyCld, and the screen returns to the service list so you can start again later. A second run picks up where the first left off because already-imported items are skipped.
+Click **Cancel import** to stop early. Nothing more is written after the current item, but the button reads **Canceling…** until the rest of the archives has been read, which can take a while for a large mailbox. Everything imported up to that point stays in TinyCld, and the screen then returns to the service list so you can start again later. A second run picks up where the first left off because already-imported items are skipped.
 
 ## When it finishes
 

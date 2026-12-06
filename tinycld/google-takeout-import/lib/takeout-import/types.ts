@@ -53,8 +53,10 @@ export type ParsedRecord =
 
 /**
  * An item the parser found in the export but cannot turn into a record. It is
- * reported as a failure with its reason — nothing in an export is dropped
- * without the user seeing why.
+ * reported as a failure with its reason. The mail parser is the exception: it
+ * drops with no report inline images, non-text parts that are not
+ * attachments, parts with no blank line after their headers, every
+ * text/plain part after the first, and every text/html part but the last.
  */
 export interface ParsedUnreadable {
     recordType: 'unreadable'
