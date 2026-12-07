@@ -1,3 +1,4 @@
+import { choiceA11y } from '@tinycld/core/lib/a11y-state'
 import { useThemeColor } from '@tinycld/core/lib/use-app-theme'
 import { Button, ButtonText } from '@tinycld/core/ui/button'
 import { Switch } from '@tinycld/core/ui/switch'
@@ -112,7 +113,7 @@ export function ChoicePanel({ section }: { section: TakeoutSection }) {
 
     if (section.step !== 'services' || !detection) return null
 
-    const filesLabel = `${pluralize(detection.fileCount, 'file', 'files')} · ${formatBytes(detection.totalSize)}`
+    const filesLabel = `${pluralize(detection.fileCount, 'file', 'files')} to import · ${formatBytes(detection.totalSize)}`
     const selectedCount = choiceRows.filter(r => r.selected).length
 
     return (
@@ -155,8 +156,7 @@ function ChoiceRowItem({
             <Pressable
                 onPress={() => onToggle(row.service)}
                 disabled={!isAvailable}
-                accessibilityRole="switch"
-                accessibilityState={{ checked: row.selected, disabled: !isAvailable }}
+                {...choiceA11y('switch', row.selected, !isAvailable)}
                 accessibilityLabel={`${row.label}, ${row.detail}`}
             >
                 <ServiceRow

@@ -51,14 +51,29 @@ async function listEntries(files: TakeoutFile[]): Promise<ArchiveEntry[]> {
  */
 async function streamMbox(
     { file, entry }: ArchiveEntry,
-    onMessage: (raw: Uint8Array, index: number) => void | Promise<void>
+    onMessage: (raw: Uint8Array, index: number) => void | Promise<void>,
+    throwIfCancelled: () => void = () => {}
 ) {
     const splitter = new MboxSplitter()
     let index = 0
     await streamEntry(file, entry, async chunk => {
-        for (const raw of splitter.push(chunk)) await onMessage(raw, index++)
+        throwIfCancelled()
+        for (const raw of splitter.push(chunk)) {
+            throwIfCancelled()
+            await onMessage(raw, index++)
+        }
     })
-    for (const raw of splitter.end()) await onMessage(raw, index++)
+    for (const raw of splitter.end()) {
+        throwIfCancelled()
+        await onMessage(raw, index++)
+    }
+}
+
+/** Thrown inside a run to unwind it when the user cancels. */
+class ImportCancelled extends Error {}
+
+function isImportedPath(path: string): boolean {
+    return isDrivePath(path) || isContactsPath(path) || isCalendarPath(path) || isMboxPath(path)
 }
 
 /**
@@ -72,12 +87,18 @@ export async function detectOnly(files: TakeoutFile[]): Promise<TakeoutDetection
     let contactCount = 0
     let eventCount = 0
     let mailThreadCount = 0
+    // Only the entries the import reads: not directories, Drive's
+    // -metadata.json files or the archive's own index page.
+    let fileCount = 0
     let totalSize = 0
 
     for (const archiveEntry of entries) {
         const { file, entry } = archiveEntry
         const path = entry.name
-        totalSize += entry.size
+        if (isImportedPath(path)) {
+            fileCount++
+            totalSize += entry.size
+        }
         try {
             if (isMboxPath(path)) {
                 await streamMbox(archiveEntry, () => {
@@ -110,7 +131,7 @@ export async function detectOnly(files: TakeoutFile[]): Promise<TakeoutDetection
         eventCount,
         driveFileCount,
         mailThreadCount,
-        fileCount: entries.length,
+        fileCount,
         totalSize,
     }
 }
@@ -130,6 +151,12 @@ export interface FallbackCallbacks {
      * front, so these keep the percentages accurate; they never gate insertion.
      */
     expectedTotals?: Partial<Record<ImportService, number>>
+    /**
+     * True once the user cancels. The run then stops reading at the next
+     * entry, 1 MB chunk of any entry, or mbox message, and calls neither
+     * onDone nor onError.
+     */
+    cancelSignal?: () => boolean
     /** Override the total-uncompressed-size ceiling. Test seam. */
     maxTotalUncompressedBytes?: number
 }
@@ -179,18 +206,22 @@ function createServiceSink(service: ImportService, callbacks: FallbackCallbacks)
 
 type Sink = ReturnType<typeof createServiceSink>
 
-async function planMailbox(archiveEntry: ArchiveEntry): Promise<MailPlan> {
+async function planMailbox(
+    archiveEntry: ArchiveEntry,
+    throwIfCancelled: () => void
+): Promise<MailPlan> {
     const builder = new MailPlanBuilder()
-    await streamMbox(archiveEntry, (raw, index) => {
+    const addHeaders = (raw: Uint8Array, index: number) => {
         const headers = readMailHeaders(raw)
         if (headers) builder.add(index, headers)
-    })
+    }
+    await streamMbox(archiveEntry, addHeaders, throwIfCancelled)
     return builder.build()
 }
 
-async function importMailbox(archiveEntry: ArchiveEntry, sink: Sink) {
-    const plan = await planMailbox(archiveEntry)
-    await streamMbox(archiveEntry, async (raw, index) => {
+async function importMailbox(archiveEntry: ArchiveEntry, sink: Sink, throwIfCancelled: () => void) {
+    const plan = await planMailbox(archiveEntry, throwIfCancelled)
+    const addMessage = async (raw: Uint8Array, index: number) => {
         const planned = plan.lookup(index)
         const message = planned ? parseMailMessage(raw) : null
         if (!planned || !message) {
@@ -208,7 +239,30 @@ async function importMailbox(archiveEntry: ArchiveEntry, sink: Sink) {
             },
             isEarliest: planned.isEarliest,
         })
-    })
+    }
+    await streamMbox(archiveEntry, addMessage, throwIfCancelled)
+}
+
+/** Parse an entry of a service whose parser needs every byte at once. */
+async function importWholeEntry(
+    service: Exclude<ImportService, 'mail'>,
+    path: string,
+    bytes: Uint8Array,
+    sink: Sink
+) {
+    if (service === 'drive') {
+        const driveFile = driveFileFromEntry(path, bytes)
+        if (driveFile) await sink.add(driveFile)
+    } else if (service === 'contacts') {
+        await sink.addMany(parseContactsEntry(path, bytes))
+    } else {
+        const { calendar, unreadable: failures } = parseCalendarEntry(path, bytes)
+        if (calendar) {
+            await sink.add(calendar)
+            await sink.addMany(calendar.events)
+        }
+        await sink.addMany(failures)
+    }
 }
 
 export async function runFallbackImport(
@@ -217,6 +271,9 @@ export async function runFallbackImport(
     context: ImportContext,
     callbacks: FallbackCallbacks
 ) {
+    const throwIfCancelled = () => {
+        if (callbacks.cancelSignal?.()) throw new ImportCancelled()
+    }
     try {
         // Pre-flight (Guard B): mail requires a resolved mailbox. Throwing here
         // converts a silent 0-thread import into a visible, retryable error.
@@ -274,6 +331,7 @@ export async function runFallbackImport(
         if (wantMail) callbacks.onProgress('mail', 'importing', totals.mail ?? 0)
 
         for (const archiveEntry of entries) {
+            throwIfCancelled()
             const { file, entry } = archiveEntry
             const path = entry.name
             const service = serviceFor(path)
@@ -281,22 +339,10 @@ export async function runFallbackImport(
             const sink = sinks[service]
             try {
                 if (service === 'mail') {
-                    await importMailbox(archiveEntry, sink)
-                } else if (service === 'drive') {
-                    const driveFile = driveFileFromEntry(path, await readEntry(file, entry))
-                    if (driveFile) await sink.add(driveFile)
-                } else if (service === 'contacts') {
-                    await sink.addMany(parseContactsEntry(path, await readEntry(file, entry)))
+                    await importMailbox(archiveEntry, sink, throwIfCancelled)
                 } else {
-                    const { calendar, unreadable: failures } = parseCalendarEntry(
-                        path,
-                        await readEntry(file, entry)
-                    )
-                    if (calendar) {
-                        await sink.add(calendar)
-                        await sink.addMany(calendar.events)
-                    }
-                    await sink.addMany(failures)
+                    const bytes = await readEntry(file, entry, throwIfCancelled)
+                    await importWholeEntry(service, path, bytes, sink)
                 }
             } catch (err) {
                 if (!(err instanceof EntryReadError)) throw err
@@ -304,6 +350,7 @@ export async function runFallbackImport(
             }
         }
 
+        throwIfCancelled()
         for (const service of services) await sinks[service].flush()
 
         if (wantContacts) callbacks.onProgress('contacts', 'done', totals.contacts ?? 0)
@@ -313,6 +360,7 @@ export async function runFallbackImport(
 
         callbacks.onDone()
     } catch (err) {
+        if (err instanceof ImportCancelled) return
         callbacks.onError(err instanceof Error ? err.message : 'Import failed')
     }
 }

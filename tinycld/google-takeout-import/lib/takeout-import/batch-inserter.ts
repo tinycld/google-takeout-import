@@ -3,11 +3,14 @@ import { newRecordId } from 'pbtsdb/core'
 import type PocketBase from 'pocketbase'
 import { describeFailure } from './describe-failure'
 import { asHtmlDocument } from './html-document'
+import { MAX_MAIL_ATTACHMENTS } from './parsers/mail'
+import { isStoredAs, sameStoredName } from './stored-file-name'
 import type {
     ImportContext,
     ImportProgress,
     ImportService,
     MailThreadPlan,
+    ParsedAttachment,
     ParsedCalendar,
     ParsedCalendarEvent,
     ParsedContact,
@@ -107,7 +110,13 @@ export function createBatchInserter({
             try {
                 const outcome = await insertRecord(record)
                 if (units > 0) onProgress(service, { [outcome]: units })
-                for (const problem of partialProblems(record)) reportUnreadable(service, problem)
+                // A skipped record was imported, and its problems reported,
+                // by an earlier run.
+                if (outcome === 'imported') {
+                    for (const problem of partialProblems(record)) {
+                        reportUnreadable(service, problem)
+                    }
+                }
             } catch (err) {
                 // A failed item is reported to the user in the import panel,
                 // not to Sentry: it is a problem with their data, not an app
@@ -175,7 +184,7 @@ export function createBatchInserter({
                 company: contact.company,
                 job_title: contact.job_title,
                 notes: contact.notes,
-                vcard_uid: contact.vcard_uid || crypto.randomUUID(),
+                vcard_uid: contact.vcard_uid || `urn:uuid:${crypto.randomUUID()}`,
                 favorite: false,
                 owner: userId,
             })
@@ -520,23 +529,26 @@ export function createBatchInserter({
     }
 
     // A message without a Message-ID is matched on sender, subject and date.
-    async function isMessageImported(threadId: string, msg: ParsedMailMessage): Promise<boolean> {
+    async function findImportedMessage(
+        threadId: string,
+        msg: ParsedMailMessage
+    ): Promise<StoredMessage | undefined> {
         if (msg.message_id) {
-            const found = await pb.collection('mail_messages').getList(1, 1, {
+            const found = await pb.collection('mail_messages').getList<StoredMessage>(1, 1, {
                 filter: pb.filter('thread = {:thread} && message_id = {:mid}', {
                     thread: threadId,
                     mid: msg.message_id,
                 }),
             })
-            return found.items.length > 0
+            return found.items[0]
         }
-        const candidates = await pb.collection('mail_messages').getList<{ date: string }>(1, 50, {
+        const candidates = await pb.collection('mail_messages').getList<StoredMessage>(1, 50, {
             filter: pb.filter(
                 'thread = {:thread} && sender_email = {:sender} && subject = {:subject}',
                 { thread: threadId, sender: msg.sender_email, subject: msg.subject.slice(0, 998) }
             ),
         })
-        return candidates.items.some(candidate => isSameInstant(candidate.date, msg.date))
+        return candidates.items.find(candidate => isSameInstant(candidate.date ?? '', msg.date))
     }
 
     async function insertMailRecord(record: ParsedMailMessageRecord): Promise<InsertOutcome> {
@@ -548,19 +560,60 @@ export function createBatchInserter({
             thread = await resolveThread(record)
             threads.set(record.thread.key, thread)
         }
-        if (thread.reused && (await isMessageImported(thread.id, record.message))) return 'skipped'
+        if (thread.reused) {
+            const existing = await findImportedMessage(thread.id, record.message)
+            if (existing) {
+                // An earlier run may have stored the message but failed to
+                // set the thread snippet or link its inline images.
+                if (record.isEarliest) await repairThreadSnippet(thread.id, record.message)
+                await repairInlineImages(existing, record.message)
+                return 'skipped'
+            }
+        }
 
-        await insertMailMessage(thread.id, record.message)
+        const created = await insertMailMessage(thread.id, record.message)
         const hasSnippet = isThreadStart && !thread.reused
-        if (record.isEarliest && !hasSnippet) {
-            const id = thread.id
+        if (record.isEarliest && !hasSnippet) await setThreadSnippet(thread.id, record.message)
+        const cidMap = inlineImageMapByPosition(created, record.message.attachments)
+        if (cidMap) await writeCidMap(created, record.message, cidMap)
+        return 'imported'
+    }
+
+    // The message is stored already, so a failure here is reported as a
+    // problem of the message, and the next run sets the snippet.
+    async function setThreadSnippet(threadId: string, msg: ParsedMailMessage) {
+        try {
             await withRetry(() =>
                 pb
                     .collection('mail_threads')
-                    .update(id, { snippet: record.message.snippet.slice(0, 300) })
+                    .update(threadId, { snippet: msg.snippet.slice(0, 300) })
+            )
+        } catch (err) {
+            reportUnreadable(
+                'mail',
+                `"${msg.subject || '(No Subject)'}": The thread summary could not be set (${describeFailure(err)}); run the import again to set it`
             )
         }
-        return 'imported'
+    }
+
+    // The message exists, so a failed read is a problem of the message, not a
+    // failure of it.
+    async function repairThreadSnippet(threadId: string, msg: ParsedMailMessage) {
+        if (!msg.snippet) return
+        let snippet: string | undefined
+        try {
+            const thread = await withRetry(() =>
+                pb.collection('mail_threads').getOne<{ snippet?: string }>(threadId)
+            )
+            snippet = thread.snippet
+        } catch (err) {
+            reportUnreadable(
+                'mail',
+                `"${msg.subject || '(No Subject)'}": The thread summary could not be checked (${describeFailure(err)}); run the import again to check it`
+            )
+            return
+        }
+        if (!snippet) await setThreadSnippet(threadId, msg)
     }
 
     async function insertMailMessage(threadId: string, msg: ParsedMailMessage) {
@@ -585,16 +638,163 @@ export function createBatchInserter({
         })
         formData.append('body_html', htmlBlob)
 
-        for (const att of msg.attachments) {
-            const blob = new Blob([att.bytes], { type: att.mime_type })
-            const file = new File([blob], att.filename, { type: att.mime_type })
-            formData.append('attachments', file)
-        }
+        for (const att of msg.attachments) formData.append('attachments', attachmentFile(att))
 
-        await withRetry(() => pb.collection('mail_messages').create(formData))
+        return withRetry(() => pb.collection('mail_messages').create<StoredMessage>(formData))
+    }
+
+    // A found row may lack inline images (versions before 0.4 dropped them)
+    // or their links (a failed cid_map write): add and link what is missing.
+    //
+    // Some problems cannot be fixed by a later run: an image whose name
+    // matches stored files ambiguously, and an image that does not fit in a
+    // full row. They are reported only on the first repair of a row, which a
+    // row without a cid_map marks: the repair always writes one, empty when
+    // nothing could be linked, so a later run stays silent.
+    async function repairInlineImages(existing: StoredMessage, msg: ParsedMailMessage) {
+        if (!msg.attachments.some(att => att.content_id)) return
+        const isFirstRepair = existing.cid_map == null
+        const { cidMap, missing, ambiguous } = matchStoredInlineImages(existing, msg.attachments)
+        if (isFirstRepair && ambiguous.length > 0) {
+            const names = ambiguous.map(att => `"${att.filename}"`).join(', ')
+            reportUnreadable(
+                'mail',
+                `"${msg.subject || '(No Subject)'}": Inline images ${names} could not be linked: the message holds other files of the same name`
+            )
+        }
+        const added = await addInlineImages(existing, msg, missing, isFirstRepair)
+        const links = { ...cidMap, ...added }
+        if (isFirstRepair || !isLinked(existing, links)) {
+            await writeCidMap(existing, msg, { ...(existing.cid_map ?? {}), ...links })
+        }
+    }
+
+    // Appends the images to the row, as many as mail_messages.attachments
+    // still has room for, and returns their Content-ID → stored name map.
+    async function addInlineImages(
+        existing: StoredMessage,
+        msg: ParsedMailMessage,
+        images: ParsedAttachment[],
+        reportNoRoom: boolean
+    ): Promise<CidMap> {
+        const subject = msg.subject || '(No Subject)'
+        const storedCount = existing.attachments?.length ?? 0
+        const room = Math.max(0, MAX_MAIL_ATTACHMENTS - storedCount)
+        const noRoom = reportNoRoom ? images.slice(room) : []
+        for (const att of noRoom) {
+            reportUnreadable(
+                'mail',
+                `"${subject}": Inline image "${att.filename}" could not be added: the message already has ${MAX_MAIL_ATTACHMENTS} attachments`
+            )
+        }
+        const toAdd = images.slice(0, room)
+        if (toAdd.length === 0) return {}
+
+        const formData = new FormData()
+        formData.append('has_attachments', 'true')
+        for (const att of toAdd) formData.append('attachments+', attachmentFile(att))
+        let updated: StoredMessage
+        try {
+            updated = await withRetry(() =>
+                pb.collection('mail_messages').update<StoredMessage>(existing.id, formData)
+            )
+        } catch (err) {
+            reportUnreadable(
+                'mail',
+                `"${subject}": Inline images could not be added (${describeFailure(err)}); run the import again to add them`
+            )
+            return {}
+        }
+        // PocketBase appends the new files after the row's own.
+        const names = updated.attachments?.slice(storedCount) ?? []
+        const added: CidMap = {}
+        toAdd.forEach((att, i) => {
+            if (att.content_id && names[i]) added[att.content_id] = names[i]
+        })
+        return added
+    }
+
+    // The body refers to an inline image by its Content-ID. Mail resolves the
+    // reference through cid_map to the stored file name, which PocketBase
+    // chooses (see inlineImageMapByPosition / matchStoredInlineImages). The message is stored
+    // already, so a failure here is reported as a problem of the message, and
+    // the next run links what is missing.
+    async function writeCidMap(stored: StoredMessage, msg: ParsedMailMessage, cidMap: CidMap) {
+        try {
+            await withRetry(() =>
+                pb.collection('mail_messages').update(stored.id, { cid_map: cidMap })
+            )
+        } catch (err) {
+            reportUnreadable(
+                'mail',
+                `"${msg.subject || '(No Subject)'}": Inline images could not be linked (${describeFailure(err)}); run the import again to link them`
+            )
+        }
     }
 
     return { insertRecords }
+}
+
+/** The fields of a mail_messages row the inserter reads back. */
+interface StoredMessage {
+    id: string
+    date?: string
+    attachments?: string[]
+    cid_map?: Record<string, string> | null
+}
+
+function attachmentFile(att: ParsedAttachment): File {
+    const blob = new Blob([att.bytes], { type: att.mime_type })
+    return new File([blob], att.filename, { type: att.mime_type })
+}
+
+type CidMap = Record<string, string>
+
+function nonEmpty(cidMap: CidMap): CidMap | null {
+    return Object.keys(cidMap).length > 0 ? cidMap : null
+}
+
+// Content-ID → stored file name for each inline image of a row just created,
+// or null when the message has none. PocketBase answers the create with the
+// stored names in the order the files were sent.
+function inlineImageMapByPosition(
+    stored: StoredMessage,
+    attachments: ParsedAttachment[]
+): CidMap | null {
+    const cidMap: CidMap = {}
+    attachments.forEach((att, i) => {
+        const file = stored.attachments?.[i]
+        if (att.content_id && file) cidMap[att.content_id] = file
+    })
+    return nonEmpty(cidMap)
+}
+
+// The same as above for a row an earlier run made. That row can lack files:
+// versions before 0.4 dropped inline images, so positions do not line up and
+// files are matched by name. Files of one name pair in order only when the
+// row holds as many of them as the message has. An inline image with no
+// stored file of its name is `missing`. One whose name is `ambiguous` is
+// neither linked nor added: a stored row carries no file sizes, so nothing
+// tells which stored file it is.
+function matchStoredInlineImages(stored: StoredMessage, attachments: ParsedAttachment[]) {
+    const files = stored.attachments ?? []
+    const cidMap: CidMap = {}
+    const missing: ParsedAttachment[] = []
+    const ambiguous: ParsedAttachment[] = []
+    for (const att of attachments) {
+        if (!att.content_id) continue
+        const sameName = attachments.filter(other => sameStoredName(other.filename, att.filename))
+        const matches = files.filter(file => isStoredAs(att.filename, file))
+        if (matches.length === 0) missing.push(att)
+        else if (matches.length === sameName.length) {
+            cidMap[att.content_id] = matches[sameName.indexOf(att)]
+        } else ambiguous.push(att)
+    }
+    return { cidMap, missing, ambiguous }
+}
+
+function isLinked(stored: StoredMessage, cidMap: Record<string, string>): boolean {
+    return Object.entries(cidMap).every(([cid, file]) => stored.cid_map?.[cid] === file)
 }
 
 type InsertableRecord = Exclude<ParsedRecord, ParsedUnreadable>

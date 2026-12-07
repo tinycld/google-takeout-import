@@ -60,6 +60,8 @@ function recordingPb(rows: Record<string, Record<string, string>[]> = {}): {
             noteFilter(name, filter)
             return Promise.reject(Object.assign(new Error('not found'), { status: 404 }))
         },
+        // The first row given for the collection, read by id.
+        getOne: (id: string) => Promise.resolve({ ...(rows[name]?.[0] ?? {}), id }),
         getList: (_page: number, _per: number, opts: { filter: string }) => {
             noteFilter(name, opts.filter)
             return Promise.resolve({ items: rows[name] ?? [] })
@@ -76,13 +78,25 @@ function recordingPb(rows: Record<string, Record<string, string>[]> = {}): {
                 recorded.createPayloads.set(name, payloads)
             }
             nextId += 1
-            return Promise.resolve({ id: `rec_${nextId}` })
+            // PocketBase answers a file upload with the stored file names.
+            const attachments =
+                payload instanceof FormData
+                    ? payload.getAll('attachments').map(f => `stored_${(f as File).name}`)
+                    : undefined
+            return Promise.resolve({ id: `rec_${nextId}`, attachments })
         },
-        update: (_id: string, payload: Record<string, unknown>) => {
+        update: (_id: string, payload: Record<string, unknown> | FormData) => {
+            const keys =
+                payload instanceof FormData ? [...new Set(payload.keys())] : Object.keys(payload)
             const all = recorded.updateKeys.get(name) ?? []
-            all.push(Object.keys(payload).sort())
+            all.push(keys.sort())
             recorded.updateKeys.set(name, all)
-            return Promise.resolve({ id: _id })
+            // An upload is answered with the stored names of the added files.
+            const attachments =
+                payload instanceof FormData
+                    ? payload.getAll('attachments+').map(f => `stored_${(f as File).name}`)
+                    : undefined
+            return Promise.resolve({ id: _id, attachments })
         },
     })
 
@@ -166,7 +180,16 @@ const mailMessage: ParsedMailMessage = {
     snippet: 'Hi there',
     body_html: '<p>Hi</p>',
     has_attachments: true,
-    attachments: [{ filename: 'a.pdf', mime_type: 'application/pdf', bytes: new ArrayBuffer(3) }],
+    attachments: [
+        { filename: 'a.pdf', mime_type: 'application/pdf', bytes: new ArrayBuffer(3) },
+        // An inline image, linked through mail_messages.cid_map.
+        {
+            filename: 'logo.png',
+            mime_type: 'image/png',
+            bytes: new ArrayBuffer(3),
+            content_id: 'logo@x',
+        },
+    ],
     problems: [],
 }
 
@@ -318,6 +341,7 @@ const EXPECTED_CREATE_KEYS: Record<string, string[][]> = {
 }
 
 const EXPECTED_UPDATE_KEYS: Record<string, string[][]> = {
+    mail_messages: [['cid_map'], ['cid_map']],
     mail_threads: [['snippet']],
 }
 
@@ -329,6 +353,7 @@ async function runReimport() {
         mail_messages: [{ thread: 't_old', date: '2020-01-01 00:00:00.000Z' }],
         mail_thread_state: [{ id: 's_old' }],
         label_assignments: [{ id: 'la_old' }],
+        mail_threads: [{ id: 't_old', snippet: 'Hi there' }],
     })
     const inserter = createBatchInserter({
         pb,
@@ -367,7 +392,59 @@ describe('batch inserter mirrored-schema contract', () => {
         expect(recorded.createKeys.get('mail_messages')).toEqual([
             EXPECTED_CREATE_KEYS.mail_messages[0],
         ])
-        expect(Object.fromEntries(recorded.updateKeys)).toEqual({})
+        // The new message's inline image link, then the found one (which has
+        // no files, as from a version before 0.4) gets its image and link.
+        expect(Object.fromEntries(recorded.updateKeys)).toEqual({
+            mail_messages: [['cid_map'], ['attachments+', 'has_attachments'], ['cid_map']],
+        })
+    })
+
+    // An earlier run stored the message and its files but failed to write
+    // cid_map; the re-run reads the row's attachments and cid_map and links it.
+    it('re-import links the inline images of a message that has no cid_map', async () => {
+        const { pb, recorded } = recordingPb({
+            mail_messages: [
+                {
+                    id: 'm_old',
+                    thread: 't_old',
+                    // As PocketBase names them; "a" is padded for being short.
+                    attachments: ['abcdefghij0_k3j4h5g6f7.pdf', 'logo_a1b2c3d4e5.png'],
+                } as unknown as Record<string, string>,
+            ],
+            mail_thread_state: [{ id: 's_old' }],
+            label_assignments: [{ id: 'la_old' }],
+            mail_threads: [{ id: 't_old', snippet: 'Hi there' }],
+        })
+        const inserter = createBatchInserter({
+            pb,
+            context: { userId: 'u1', mailboxId: 'mb1' },
+            onProgress: () => {},
+        })
+        await inserter.insertRecords([mailMessages[1]])
+        expect(recorded.createKeys.get('mail_messages')).toBeUndefined()
+        expect(Object.fromEntries(recorded.updateKeys)).toEqual({ mail_messages: [['cid_map']] })
+    })
+
+    // An earlier run stored the earliest message but failed to set the
+    // thread snippet; the re-run reads the thread's snippet and sets it.
+    it('re-import sets the snippet of a thread that has none', async () => {
+        const { pb, recorded } = recordingPb({
+            mail_messages: [{ id: 'm_old', thread: 't_old' }],
+            mail_thread_state: [{ id: 's_old' }],
+            label_assignments: [{ id: 'la_old' }],
+            mail_threads: [{ id: 't_old', snippet: '' }],
+        })
+        const inserter = createBatchInserter({
+            pb,
+            context: { userId: 'u1', mailboxId: 'mb1' },
+            onProgress: () => {},
+        })
+        await inserter.insertRecords([mailMessages[1]])
+        expect(recorded.createKeys.get('mail_messages')).toBeUndefined()
+        expect(Object.fromEntries(recorded.updateKeys)).toEqual({
+            mail_threads: [['snippet']],
+            mail_messages: [['attachments+', 'has_attachments'], ['cid_map']],
+        })
     })
 
     it('touches exactly the expected collections', async () => {
@@ -408,7 +485,18 @@ describe('batch inserter mirrored-schema contract', () => {
         ])
     })
 
-    it('carries no residue of the deleted hosting schema anywhere', async () => {
+    // Contacts stores new vCard UIDs as urn:uuid: values (RFC 6350); a card
+    // that brought its own UID keeps it.
+    it('gives a contact without a UID a urn:uuid: UID', async () => {
+        const recorded = await runFullImport()
+        const uids = (recorded.createPayloads.get('contacts') ?? []).map(p => p.vcard_uid)
+        expect(uids[0]).toBe('v1')
+        for (const uid of uids.slice(1)) {
+            expect(uid).toMatch(/^urn:uuid:[0-9a-f-]{36}$/)
+        }
+    })
+
+    it('carries no residue of the removed org-scoped schema anywhere', async () => {
         const recorded = await runFullImport()
         const everything = [
             ...[...recorded.filters.values()].flatMap(s => [...s]),

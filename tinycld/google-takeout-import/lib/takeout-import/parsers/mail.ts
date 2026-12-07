@@ -159,9 +159,13 @@ export function parseMailMessage(raw: Uint8Array): ParsedMailMessage | null {
     const { headers, body } = parts
 
     const from = senderAddress(headers)
-    const contentType = headers['content-type'] || ''
-    const transferEncoding = headers['content-transfer-encoding'] || ''
-    const { html, attachments, problems } = extractBody(body, contentType, transferEncoding)
+    const {
+        html,
+        attachments: parsedAttachments,
+        problems: partProblems,
+    } = parsePart(headers, body)
+    const { attachments, problems: limitProblems } = fitAttachmentLimits(parsedAttachments)
+    const problems = [...partProblems, ...limitProblems]
 
     return {
         message_id: headers['message-id'] || '',
@@ -262,32 +266,136 @@ function decodeHeaderValue(value: string): string {
     )
 }
 
+// How a part's content is shown: as HTML, as plain text wrapped in <pre>, or
+// not at all (a part that became an attachment).
+type BodyKind = 'html' | 'plain' | 'none'
+
 interface BodyResult {
     html: string
+    kind: BodyKind
     attachments: ParsedAttachment[]
     /** Parts that could not be imported; the message itself still imports. */
     problems: string[]
 }
 
-function extractBody(body: string, contentType: string, transferEncoding: string): BodyResult {
-    const lowerCt = contentType.toLowerCase()
+// A part with no Content-Type is text/plain (RFC 2045). Only these types are
+// shown as the body; every other part is kept as an attachment, so an inline
+// image, a calendar invite or a forwarded message is never dropped.
+function isBodyType(mimeType: string): boolean {
+    return mimeType === '' || mimeType === 'text/plain' || mimeType === 'text/html'
+}
 
-    // Multipart message
-    if (lowerCt.includes('multipart/')) {
-        return parseMultipart(body, contentType)
+/** Parse one MIME entity: the message itself or one part of a multipart. */
+function parsePart(headers: Record<string, string>, body: string): BodyResult {
+    const contentType = headers['content-type'] || ''
+    const mimeType = contentType.split(';')[0].trim().toLowerCase()
+    const encoding = headers['content-transfer-encoding'] || ''
+    const disposition = (headers['content-disposition'] || '').trim().toLowerCase()
+
+    if (mimeType.startsWith('multipart/')) return parseMultipart(body, contentType)
+
+    if (disposition.startsWith('attachment') || !isBodyType(mimeType)) {
+        return attachmentPart(headers, body, mimeType, encoding)
     }
 
-    const charset = extractCharset(contentType)
-    const decoded = decodeTextPart(body, transferEncoding, charset)
-
-    if (lowerCt.includes('text/html')) {
-        return { html: decoded, attachments: [], problems: [] }
+    const decoded = decodeTextPart(body, encoding, extractCharset(contentType))
+    if (mimeType === 'text/html') {
+        return { html: decoded, kind: 'html', attachments: [], problems: [] }
     }
+    // Wrap the decoded text so it is never discarded (the old code threw it
+    // away and fell back to the raw body, which leaked quoted-printable).
+    return {
+        html: `<pre>${escapeHtml(decoded)}</pre>`,
+        kind: 'plain',
+        attachments: [],
+        problems: [],
+    }
+}
 
-    // text/plain or unknown — wrap the decoded text so it is never discarded
-    // (defect 5: the old code threw `decoded` away, forcing the raw-body
-    // fallback that leaked quoted-printable artifacts).
-    return { html: `<pre>${escapeHtml(decoded)}</pre>`, attachments: [], problems: [] }
+function attachmentPart(
+    headers: Record<string, string>,
+    body: string,
+    mimeType: string,
+    encoding: string
+): BodyResult {
+    const filenameMatch =
+        (headers['content-disposition'] || '').match(/filename="?([^";\n]+)"?/i) ||
+        (headers['content-type'] || '').match(/name="?([^";\n]+)"?/i)
+    const filename = decodeHeaderValue(filenameMatch?.[1]?.trim() || '') || 'attachment'
+    const contentId = normalizeContentId(headers['content-id'] || '')
+    const result: BodyResult = { html: '', kind: 'none', attachments: [], problems: [] }
+    try {
+        result.attachments.push({
+            filename,
+            mime_type: mimeType || 'application/octet-stream',
+            bytes: decodeAttachmentBytes(body, encoding),
+            ...(contentId ? { content_id: contentId } : {}),
+        })
+    } catch {
+        result.problems.push(`Attachment "${filename}" could not be decoded`)
+    }
+    return result
+}
+
+// The form of mail's cid_map keys: no angle brackets, no "cid:", lowercase.
+function normalizeContentId(value: string): string {
+    return value.trim().toLowerCase().replace(/^cid:/, '').replace(/^<|>$/g, '')
+}
+
+// A header line is a field name (printable, no space or colon) and a colon.
+const HEADER_LINE = /^[!-9;-~]+:/
+
+/**
+ * Split one multipart segment into headers and body. The headers end at the
+ * first blank line or at the first line that is not a header, so a part with
+ * no blank line (an empty attachment) or with no headers keeps its content.
+ */
+function splitPart(segment: string): RawParts {
+    // The rest of the boundary line, and the line break that belongs to the
+    // next boundary, are not part of the content.
+    const lines = segment
+        .replace(/^[ \t]*\r?\n/, '')
+        .replace(/\r?\n$/, '')
+        .split('\n')
+    let headerLines = 0
+    while (headerLines < lines.length) {
+        const line = lines[headerLines].replace(/\r$/, '')
+        if (line === '') {
+            return {
+                headers: parseHeaders(lines.slice(0, headerLines).join('\n')),
+                body: lines.slice(headerLines + 1).join('\n'),
+            }
+        }
+        const continues = headerLines > 0 && /^[ \t]/.test(line)
+        if (!HEADER_LINE.test(line) && !continues) break
+        headerLines++
+    }
+    return {
+        headers: parseHeaders(lines.slice(0, headerLines).join('\n')),
+        body: lines.slice(headerLines).join('\n'),
+    }
+}
+
+// The limits of mail_messages.attachments. A message over them fails to
+// import as a whole, so the extra attachments are reported and left out.
+export const MAX_MAIL_ATTACHMENTS = 20
+const MAX_MAIL_ATTACHMENT_BYTES = 25 * 1024 * 1024
+
+function fitAttachmentLimits(parsed: ParsedAttachment[]) {
+    const attachments: ParsedAttachment[] = []
+    const problems: string[] = []
+    for (const attachment of parsed) {
+        if (attachment.bytes.byteLength > MAX_MAIL_ATTACHMENT_BYTES) {
+            problems.push(`Attachment "${attachment.filename}" is larger than 25 MB`)
+        } else if (attachments.length >= MAX_MAIL_ATTACHMENTS) {
+            problems.push(
+                `Attachment "${attachment.filename}" is over the limit of ${MAX_MAIL_ATTACHMENTS} attachments`
+            )
+        } else {
+            attachments.push(attachment)
+        }
+    }
+    return { attachments, problems }
 }
 
 function parseMultipart(body: string, contentType: string): BodyResult {
@@ -295,77 +403,45 @@ function parseMultipart(body: string, contentType: string): BodyResult {
     if (!boundaryMatch) {
         return {
             html: `<pre>${escapeHtml(body)}</pre>`,
+            kind: 'plain',
             attachments: [],
             problems: ['The body has no MIME boundary, so it was imported as raw text'],
         }
     }
 
-    const boundary = boundaryMatch[1]
-    const parts = body.split(`--${boundary}`)
-
-    let html = ''
-    let plainText = ''
-    const attachments: ParsedAttachment[] = []
-    const problems: string[] = []
-
-    for (const part of parts) {
-        if (part.trim() === '--' || !part.trim()) continue
-
-        const partHeaderEnd = part.search(/\n\r?\n/)
-        if (partHeaderEnd === -1) continue
-
-        const partHeaders = parseHeaders(part.slice(0, partHeaderEnd))
-        const partBody = part.slice(partHeaderEnd).replace(/^\n\r?\n/, '')
-        const partCtRaw = partHeaders['content-type'] || ''
-        const partCt = partCtRaw.toLowerCase()
-        const partEncoding = partHeaders['content-transfer-encoding'] || ''
-        const disposition = (partHeaders['content-disposition'] || '').toLowerCase()
-
-        // Recurse into nested multipart
-        if (partCt.includes('multipart/')) {
-            const nested = parseMultipart(partBody, partCtRaw)
-            if (nested.html) html = nested.html
-            attachments.push(...nested.attachments)
-            problems.push(...nested.problems)
-            continue
-        }
-
-        // Skip inline images
-        if (disposition.includes('inline') && partCt.startsWith('image/')) continue
-
-        // Attachment
-        if (disposition.includes('attachment')) {
-            const filenameMatch =
-                disposition.match(/filename="?([^";\n]+)"?/i) ||
-                partCt.match(/name="?([^";\n]+)"?/i)
-            const filename = filenameMatch?.[1]?.trim() || 'attachment'
-            const mimeType = partCt.split(';')[0].trim() || 'application/octet-stream'
-
-            try {
-                const decoded = decodeAttachmentBytes(partBody, partEncoding)
-                attachments.push({ filename, mime_type: mimeType, bytes: decoded })
-            } catch {
-                problems.push(`Attachment "${filename}" could not be decoded`)
-            }
-            continue
-        }
-
-        // Text parts — honor this part's own charset
-        const charset = extractCharset(partCtRaw)
-        const decoded = decodeTextPart(partBody, partEncoding, charset)
-        if (partCt.includes('text/html')) {
-            html = decoded
-        } else if (partCt.includes('text/plain') && !plainText) {
-            plainText = decoded
-        }
+    const results: BodyResult[] = []
+    // The text before the first boundary is a preamble for non-MIME readers,
+    // and the text after the closing boundary ("--boundary--") is an epilogue.
+    for (const segment of body.split(`--${boundaryMatch[1]}`).slice(1)) {
+        if (segment.startsWith('--')) break
+        const part = splitPart(segment)
+        results.push(parsePart(part.headers, part.body))
     }
 
-    // Fallback to plain text wrapped in HTML
-    if (!html && plainText) {
-        html = `<pre>${escapeHtml(plainText)}</pre>`
+    const attachments = results.flatMap(r => r.attachments)
+    const problems = results.flatMap(r => r.problems)
+    if (/^multipart\/alternative\b/i.test(contentType.trim())) {
+        // Alternatives are one content in several forms, in order of
+        // preference: show the last HTML one, else the last plain one.
+        const lastFirst = [...results].reverse()
+        const chosen =
+            lastFirst.find(r => r.kind === 'html') ?? lastFirst.find(r => r.kind === 'plain')
+        return { html: chosen?.html ?? '', kind: chosen?.kind ?? 'none', attachments, problems }
     }
 
-    return { html, attachments, problems }
+    // multipart/mixed, related and the rest: every shown part is content.
+    const shown = results.filter(r => r.kind !== 'none')
+    return {
+        html: shown.map(r => r.html).join('\n'),
+        kind: combinedKind(shown),
+        attachments,
+        problems,
+    }
+}
+
+function combinedKind(shown: BodyResult[]): BodyKind {
+    if (shown.some(r => r.kind === 'html')) return 'html'
+    return shown.length > 0 ? 'plain' : 'none'
 }
 
 /** Transport-decode a text part, then charset-decode the resulting bytes. */

@@ -59,6 +59,10 @@ async function openMonth(page: Page, target: string) {
         if (current === target) return
         const dir = new Date(`1 ${current}`) > new Date(`1 ${target}`) ? 'Previous' : 'Next'
         await page.getByRole('button', { name: dir, exact: true }).click()
+        // The month changes through the route, so the label updates after
+        // the click returns. Reading it before then saw the old month, sent
+        // one click too many, and the view ended a month past the target.
+        await expect(label).not.toHaveText(current)
     }
     throw new Error(`calendar never reached ${target}`)
 }
@@ -134,8 +138,13 @@ test.describe('Google Takeout Import', () => {
         await visibleText(page, 'Test Entry #3').first().click()
         await expect(eventPopover(page).getByText('Test Entry #3')).toBeVisible()
         await expect(eventPopover(page).getByText('Monday, April 13')).toBeVisible()
-        await expect(eventPopover(page).getByText('2 guests')).toBeVisible()
-        await expect(eventPopover(page).getByText('testermctesty@argosity.com')).toBeVisible()
+        // The popover lists each guest with their answer. A guest with no
+        // name shows the address twice: as the name and as the address.
+        await expect(eventPopover(page).getByText('Guests (2)')).toBeVisible()
+        await expect(
+            eventPopover(page).getByText('testermctesty@argosity.com').first()
+        ).toBeVisible()
+        await expect(eventPopover(page).getByText('bobby@bob.com').first()).toBeVisible()
         await closeEventPopover(page)
 
         // --- "30 min with tester": recurring timed events from appointment schedule ---
@@ -147,7 +156,7 @@ test.describe('Google Takeout Import', () => {
         await visibleText(page, 'Test Entry #1').first().click()
         await expect(eventPopover(page).getByText('Test Entry #1')).toBeVisible()
         await expect(eventPopover(page).getByText('Monday, April 6')).toBeVisible()
-        await expect(eventPopover(page).getByText(/guest/)).not.toBeVisible()
+        await expect(eventPopover(page).getByText(/^Guests \(/)).not.toBeVisible()
         await closeEventPopover(page)
 
         // --- Test Entry #2: all-day Apr 24 (Friday) ---
@@ -156,7 +165,7 @@ test.describe('Google Takeout Import', () => {
         await visibleText(page, 'Test Entry #2').first().click()
         await expect(eventPopover(page).getByText('Test Entry #2')).toBeVisible()
         await expect(eventPopover(page).getByText('Friday, April 24')).toBeVisible()
-        await expect(eventPopover(page).getByText(/guest/)).not.toBeVisible()
+        await expect(eventPopover(page).getByText(/^Guests \(/)).not.toBeVisible()
         await closeEventPopover(page)
     })
 
@@ -171,7 +180,7 @@ test.describe('Google Takeout Import', () => {
         await expect(eventPopover(page).getByText('Friday, May 1')).toBeVisible()
         // FREQ=MONTHLY;COUNT=12;BYMONTHDAY=1 → "Monthly on day 1, 12 times"
         await expect(eventPopover(page).getByText('Monthly on day 1, 12 times')).toBeVisible()
-        await expect(eventPopover(page).getByText(/guest/)).not.toBeVisible()
+        await expect(eventPopover(page).getByText(/^Guests \(/)).not.toBeVisible()
         await closeEventPopover(page)
 
         await openMonth(page, 'June 2026')

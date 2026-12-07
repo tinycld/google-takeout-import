@@ -36,12 +36,13 @@ async function runOnMainThread(
     context: ImportContext
 ) {
     const store = useTakeoutImportStore.getState()
+    const cancelSignal = () => useTakeoutImportStore.getState().cancelRequested
     const inserter = createBatchInserter({
         pb,
         context,
         onProgress: (service, update) =>
             useTakeoutImportStore.getState().updateProgress(service, update),
-        cancelSignal: () => useTakeoutImportStore.getState().cancelRequested,
+        cancelSignal,
     })
 
     await runFallbackImport(files, services, context, {
@@ -52,6 +53,7 @@ async function runOnMainThread(
             useTakeoutImportStore.getState().updateProgress(service, { phase, total })
         },
         onDone: () => {},
+        cancelSignal,
         onError: message => {
             throw new Error(message)
         },

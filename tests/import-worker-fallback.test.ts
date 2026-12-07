@@ -174,6 +174,114 @@ describe('runFallbackImport streaming', () => {
     })
 })
 
+describe('cancel', () => {
+    function bigMailbox() {
+        const messages = Array.from({ length: 3000 }, (_, i) =>
+            simpleMessage(`t${i}`, `Subject ${i}`, 'x'.repeat(1000))
+        )
+        return zipFile({ [MBOX_PATH]: [strToU8(mbox(messages)), { level: 0 }] })
+    }
+
+    it('stops reading the mbox during the plan pass', async () => {
+        const file = bigMailbox()
+        let cancelled = false
+        const { callbacks, batches, isDone } = collectingCallbacks({
+            onProgress: (_service, phase) => {
+                if (phase === 'importing') cancelled = true
+            },
+            cancelSignal: () => cancelled,
+        })
+
+        await runFallbackImport([file], ['mail'], CONTEXT, callbacks)
+
+        expect(batches).toHaveLength(0)
+        expect(isDone()).toBe(false)
+        // About 3 MB of mbox in 1 MB chunks: one chunk at most after cancel.
+        const chunkReads = file.reads.filter(n => n === READ_CHUNK_BYTES)
+        expect(chunkReads.length).toBeLessThanOrEqual(1)
+    })
+
+    it('stops reading the mbox during the insert pass', async () => {
+        const file = bigMailbox()
+        let cancelled = false
+        const { callbacks, batches } = collectingCallbacks({
+            onBatch: async (_service, records) => {
+                batches.push({ service: 'mail', records })
+                cancelled = true
+            },
+            cancelSignal: () => cancelled,
+        })
+
+        await runFallbackImport([file], ['mail'], CONTEXT, callbacks)
+
+        expect(batches).toHaveLength(1)
+    })
+
+    it('reads no more entries after cancel', async () => {
+        const file = zipFile({
+            'Takeout/Drive/a.txt': strToU8('a'),
+            'Takeout/Drive/b.txt': strToU8('b'),
+            'Takeout/Drive/c.txt': strToU8('c'),
+        })
+        let cancelled = false
+        const { callbacks, batches } = collectingCallbacks({
+            onProgress: (_service, phase) => {
+                if (phase === 'importing') cancelled = true
+            },
+            cancelSignal: () => cancelled,
+        })
+
+        await runFallbackImport([file], ['drive'], CONTEXT, callbacks)
+        const cancelledReads = file.reads.length
+        await runFallbackImport([file], ['drive'], CONTEXT, collectingCallbacks().callbacks)
+        const fullReads = file.reads.length - cancelledReads
+
+        expect(batches).toHaveLength(0)
+        // Each entry costs a header read and a data read; none was made.
+        expect(fullReads - cancelledReads).toBe(6)
+    })
+})
+
+describe('cancel inside a large entry', () => {
+    it('stops reading a Drive file at the next chunk', async () => {
+        // Random bytes do not compress, so the stored entry is ~4 MB.
+        const big = new Uint8Array(4 * READ_CHUNK_BYTES)
+        for (let i = 0; i < big.length; i += 65536) {
+            big.set(crypto.getRandomValues(new Uint8Array(65536)), i)
+        }
+        const file = zipFile({ 'Takeout/Drive/big.bin': big })
+        const chunkReads = () => file.reads.filter(n => n === READ_CHUNK_BYTES).length
+        // The user cancels while the first chunk of the file is read.
+        const { callbacks, batches } = collectingCallbacks({
+            cancelSignal: () => chunkReads() >= 1,
+        })
+
+        await runFallbackImport([file], ['drive'], CONTEXT, callbacks)
+
+        expect(batches.flatMap(b => b.records).some(r => r.recordType === 'drive_file')).toBe(false)
+        expect(chunkReads()).toBe(1)
+    })
+})
+
+describe('detection file count', () => {
+    it('counts only the files the import reads, and their size', async () => {
+        const vcf = strToU8('BEGIN:VCARD\nVERSION:3.0\nFN:Jane Doe\nEND:VCARD')
+        const doc = strToU8('drive file')
+        const file = zipFile({
+            'Takeout/Drive/folder/': new Uint8Array(),
+            'Takeout/Drive/folder/doc.txt': doc,
+            'Takeout/Drive/folder/doc.txt-metadata.json': strToU8('{"title":"doc"}'),
+            'Takeout/Contacts/All Contacts/All Contacts.vcf': vcf,
+            'Takeout/archive_browser.html': strToU8('<html>index</html>'),
+        })
+
+        const detection = await detectOnly([file])
+
+        expect(detection.fileCount).toBe(2)
+        expect(detection.totalSize).toBe(vcf.length + doc.length)
+    })
+})
+
 describe('range reads', () => {
     it('never reads more than one chunk of an archive at a time', async () => {
         const messages = Array.from({ length: 3000 }, (_, i) =>

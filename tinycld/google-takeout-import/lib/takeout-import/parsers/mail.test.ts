@@ -273,3 +273,228 @@ describe('sender addresses', () => {
         })
     })
 })
+
+function parse(contentType: string, parts: string[]): ParsedMailMessage {
+    const raw = [...HEADERS, 'Subject: parts', `Content-Type: ${contentType}`, '', ...parts].join(
+        '\n'
+    )
+    const parsed = parseMailMessage(rawMessages([raw])[0])
+    if (!parsed) throw new Error('message did not parse')
+    return parsed
+}
+
+const PNG_BASE64 = btoa('\x89PNG fake image')
+
+describe('multipart parts are never dropped silently', () => {
+    it('keeps an inline image as an attachment with its Content-ID', () => {
+        const msg = parse('multipart/related; boundary="B"', [
+            '--B',
+            'Content-Type: text/html; charset=utf-8',
+            '',
+            '<p>see <img src="cid:logo@x"></p>',
+            '--B',
+            'Content-Type: image/png; name="logo.png"',
+            'Content-Disposition: inline; filename="logo.png"',
+            'Content-ID: <logo@x>',
+            'Content-Transfer-Encoding: base64',
+            '',
+            PNG_BASE64,
+            '--B--',
+        ])
+        expect(msg.attachments).toHaveLength(1)
+        expect(msg.attachments[0]).toMatchObject({
+            filename: 'logo.png',
+            mime_type: 'image/png',
+            content_id: 'logo@x',
+        })
+        expect(msg.body_html).toContain('cid:logo@x')
+        expect(msg.problems).toEqual([])
+    })
+
+    it('keeps an image part with no Content-Disposition as an attachment', () => {
+        const msg = parse('multipart/mixed; boundary="B"', [
+            '--B',
+            'Content-Type: text/plain',
+            '',
+            'hello',
+            '--B',
+            'Content-Type: image/png; name="pic.png"',
+            'Content-Transfer-Encoding: base64',
+            '',
+            PNG_BASE64,
+            '--B--',
+        ])
+        expect(msg.attachments.map(a => a.filename)).toEqual(['pic.png'])
+    })
+
+    it('keeps a non-text part that is not marked as an attachment', () => {
+        const msg = parse('multipart/alternative; boundary="B"', [
+            '--B',
+            'Content-Type: text/plain',
+            '',
+            'invite',
+            '--B',
+            'Content-Type: text/calendar; method=REQUEST',
+            '',
+            'BEGIN:VCALENDAR',
+            'END:VCALENDAR',
+            '--B--',
+        ])
+        expect(msg.body_html).toContain('invite')
+        expect(msg.attachments).toHaveLength(1)
+        expect(msg.attachments[0].mime_type).toBe('text/calendar')
+    })
+
+    it('keeps an attachment whose headers have no blank line after them', () => {
+        const msg = parse('multipart/mixed; boundary="B"', [
+            '--B',
+            'Content-Type: text/plain',
+            '',
+            'body',
+            '--B',
+            'Content-Type: application/pdf; name="empty.pdf"',
+            'Content-Disposition: attachment; filename="empty.pdf"',
+            '--B--',
+        ])
+        expect(msg.attachments.map(a => a.filename)).toEqual(['empty.pdf'])
+        expect(msg.attachments[0].bytes.byteLength).toBe(0)
+    })
+
+    it('keeps the text of a part that has no headers', () => {
+        const msg = parse('multipart/mixed; boundary="B"', [
+            'This is a multi-part message in MIME format.',
+            '--B',
+            'Content-Type: text/plain',
+            '',
+            'body',
+            '--B',
+            'text with no headers at all',
+            '--B--',
+            'epilogue',
+        ])
+        expect(msg.body_html).toContain('text with no headers at all')
+        expect(msg.body_html).not.toContain('MIME format')
+        expect(msg.body_html).not.toContain('epilogue')
+    })
+
+    it('joins every text part of a multipart/mixed message', () => {
+        const msg = parse('multipart/mixed; boundary="B"', [
+            '--B',
+            'Content-Type: text/plain',
+            '',
+            'first part',
+            '--B',
+            'Content-Type: text/plain',
+            '',
+            'second part',
+            '--B--',
+        ])
+        expect(msg.body_html).toContain('first part')
+        expect(msg.body_html).toContain('second part')
+    })
+
+    it('keeps an HTML part when a later mixed part is plain text', () => {
+        const msg = parse('multipart/mixed; boundary="B"', [
+            '--B',
+            'Content-Type: text/html',
+            '',
+            '<p>rich part</p>',
+            '--B',
+            'Content-Type: text/plain',
+            '',
+            'footer text',
+            '--B--',
+        ])
+        expect(msg.body_html).toContain('<p>rich part</p>')
+        expect(msg.body_html).toContain('footer text')
+    })
+
+    it('does not replace an earlier mixed HTML part with a nested one', () => {
+        const msg = parse('multipart/mixed; boundary="OUT"', [
+            '--OUT',
+            'Content-Type: text/html',
+            '',
+            '<p>outer html</p>',
+            '--OUT',
+            'Content-Type: multipart/alternative; boundary="IN"',
+            '',
+            '--IN',
+            'Content-Type: text/plain',
+            '',
+            'inner plain',
+            '--IN',
+            'Content-Type: text/html',
+            '',
+            '<p>inner html</p>',
+            '--IN--',
+            '--OUT--',
+        ])
+        expect(msg.body_html).toContain('outer html')
+        expect(msg.body_html).toContain('inner html')
+        expect(msg.body_html).not.toContain('inner plain')
+    })
+
+    it('shows the last HTML alternative, including a nested multipart one', () => {
+        const msg = parse('multipart/alternative; boundary="OUT"', [
+            '--OUT',
+            'Content-Type: text/plain',
+            '',
+            'plain version',
+            '--OUT',
+            'Content-Type: text/html',
+            '',
+            '<p>simple html</p>',
+            '--OUT',
+            'Content-Type: multipart/related; boundary="IN"',
+            '',
+            '--IN',
+            'Content-Type: text/html',
+            '',
+            '<p>rich html <img src="cid:a@x"></p>',
+            '--IN',
+            'Content-Type: image/png',
+            'Content-ID: <a@x>',
+            'Content-Transfer-Encoding: base64',
+            '',
+            PNG_BASE64,
+            '--IN--',
+            '--OUT--',
+        ])
+        expect(msg.body_html).toContain('rich html')
+        expect(msg.body_html).not.toContain('simple html')
+        expect(msg.body_html).not.toContain('plain version')
+        expect(msg.attachments).toHaveLength(1)
+    })
+
+    it('uses the plain alternative when there is no HTML one', () => {
+        const msg = parse('multipart/alternative; boundary="B"', [
+            '--B',
+            'Content-Type: text/plain',
+            '',
+            'only plain',
+            '--B--',
+        ])
+        expect(msg.body_html).toContain('only plain')
+    })
+
+    it('reports the attachments over the mail attachment limit', () => {
+        const attachments = Array.from({ length: 22 }, (_, i) => [
+            '--B',
+            `Content-Type: application/octet-stream; name="f${i}.bin"`,
+            `Content-Disposition: attachment; filename="f${i}.bin"`,
+            '',
+            'x',
+        ]).flat()
+        const msg = parse('multipart/mixed; boundary="B"', [
+            '--B',
+            'Content-Type: text/plain',
+            '',
+            'body',
+            ...attachments,
+            '--B--',
+        ])
+        expect(msg.attachments).toHaveLength(20)
+        expect(msg.problems).toHaveLength(2)
+        expect(msg.problems[0]).toContain('f20.bin')
+    })
+})

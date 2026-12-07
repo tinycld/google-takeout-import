@@ -225,8 +225,16 @@ export async function streamEntry(
     }
 }
 
-/** Decompress one entry whole. Use only where the consumer needs every byte at once. */
-export async function readEntry(file: TakeoutFile, entry: ZipEntry): Promise<Uint8Array> {
+/**
+ * Decompress one entry whole. Use only where the consumer needs every byte at
+ * once. `beforeChunk` runs before each decompressed chunk is kept; it may
+ * throw to stop the read.
+ */
+export async function readEntry(
+    file: TakeoutFile,
+    entry: ZipEntry,
+    beforeChunk: () => void = () => {}
+): Promise<Uint8Array> {
     let bytes: Uint8Array
     try {
         bytes = new Uint8Array(entry.size)
@@ -236,6 +244,7 @@ export async function readEntry(file: TakeoutFile, entry: ZipEntry): Promise<Uin
     }
     let filled = 0
     await streamEntry(file, entry, chunk => {
+        beforeChunk()
         if (filled + chunk.length > bytes.length) {
             throw new EntryReadError(`${entry.name}: holds more data than its directory says`)
         }
