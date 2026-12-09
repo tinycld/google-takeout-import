@@ -280,7 +280,9 @@ interface BodyResult {
 
 // A part with no Content-Type is text/plain (RFC 2045). Only these types are
 // shown as the body; every other part is kept as an attachment, so an inline
-// image, a calendar invite or a forwarded message is never dropped.
+// image, a calendar invite or a forwarded message is never dropped. The one
+// exception is another rendering of the body in an alternative
+// (isOtherRendering).
 function isBodyType(mimeType: string): boolean {
     return mimeType === '' || mimeType === 'text/plain' || mimeType === 'text/html'
 }
@@ -409,18 +411,20 @@ function parseMultipart(body: string, contentType: string): BodyResult {
         }
     }
 
+    const isAlternative = /^multipart\/alternative\b/i.test(contentType.trim())
     const results: BodyResult[] = []
     // The text before the first boundary is a preamble for non-MIME readers,
     // and the text after the closing boundary ("--boundary--") is an epilogue.
     for (const segment of body.split(`--${boundaryMatch[1]}`).slice(1)) {
         if (segment.startsWith('--')) break
         const part = splitPart(segment)
+        if (isAlternative && isOtherRendering(part.headers)) continue
         results.push(parsePart(part.headers, part.body))
     }
 
     const attachments = results.flatMap(r => r.attachments)
     const problems = results.flatMap(r => r.problems)
-    if (/^multipart\/alternative\b/i.test(contentType.trim())) {
+    if (isAlternative) {
         // Alternatives are one content in several forms, in order of
         // preference: show the last HTML one, else the last plain one.
         const lastFirst = [...results].reverse()
@@ -437,6 +441,18 @@ function parseMultipart(body: string, contentType: string): BodyResult {
         attachments,
         problems,
     }
+}
+
+// In an alternative, a text part that is not a body type is the same content
+// for another reader (text/x-amp-html, text/watch-html), so it is not kept as
+// an attachment. A calendar invite is the event itself, not a copy of the
+// body, and a part marked as an attachment was sent as a file: both are kept.
+function isOtherRendering(headers: Record<string, string>): boolean {
+    const mimeType = (headers['content-type'] || '').split(';')[0].trim().toLowerCase()
+    const disposition = (headers['content-disposition'] || '').trim().toLowerCase()
+    if (!mimeType.startsWith('text/') || isBodyType(mimeType)) return false
+    if (mimeType === 'text/calendar') return false
+    return !disposition.startsWith('attachment')
 }
 
 function combinedKind(shown: BodyResult[]): BodyKind {

@@ -209,6 +209,59 @@ describe('mail parser', () => {
         expect(msg.problems).toEqual(['Attachment "a.pdf" could not be decoded'])
     })
 
+    const alternative = (parts: string[][]) =>
+        mailMessage(
+            [`Content-Type: multipart/alternative; boundary="${boundary}"`],
+            [...parts.flatMap(part => [`--${boundary}`, ...part]), `--${boundary}--`].join('\n')
+        )
+
+    // An AMP email carries the same content as text/x-amp-html next to the
+    // plain and HTML forms; an Apple Watch one as text/watch-html.
+    it('drops other renderings of the body in an alternative', () => {
+        const msg = onlyMessage(
+            alternative([
+                ['Content-Type: text/plain', '', 'hello'],
+                ['Content-Type: text/x-amp-html', '', '<html amp4email>hello</html>'],
+                ['Content-Type: text/watch-html', '', '<b>hello</b>'],
+                ['Content-Type: text/html', '', '<p>hello</p>'],
+            ])
+        )
+        expect(msg.attachments).toEqual([])
+        expect(msg.has_attachments).toBe(false)
+        expect(msg.body_html).toContain('<p>hello</p>')
+    })
+
+    it('keeps a calendar invite in an alternative as an attachment', () => {
+        const msg = onlyMessage(
+            alternative([
+                ['Content-Type: text/plain', '', 'invite'],
+                ['Content-Type: text/html', '', '<p>invite</p>'],
+                [
+                    'Content-Type: text/calendar; method=REQUEST; name="invite.ics"',
+                    '',
+                    'BEGIN:VCALENDAR',
+                ],
+            ])
+        )
+        expect(msg.attachments.map(att => att.mime_type)).toEqual(['text/calendar'])
+        expect(msg.body_html).toContain('<p>invite</p>')
+    })
+
+    it('keeps an alternative part marked as an attachment', () => {
+        const msg = onlyMessage(
+            alternative([
+                ['Content-Type: text/html', '', '<p>hi</p>'],
+                [
+                    'Content-Type: text/x-amp-html; name="a.html"',
+                    'Content-Disposition: attachment; filename="a.html"',
+                    '',
+                    '<html amp4email>hi</html>',
+                ],
+            ])
+        )
+        expect(msg.attachments.map(att => att.filename)).toEqual(['a.html'])
+    })
+
     it('keeps the body of a multipart message with no boundary as raw text', () => {
         const msg = onlyMessage(mailMessage(['Content-Type: multipart/mixed'], 'raw body'))
         expect(msg.body_html).toBe('<pre>raw body</pre>')
