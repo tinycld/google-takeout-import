@@ -393,7 +393,7 @@ describe('batch inserter mirrored-schema contract', () => {
             EXPECTED_CREATE_KEYS.mail_messages[0],
         ])
         // The new message's inline image link, then the found one (which has
-        // no files, as from a version before 0.4) gets its image and link.
+        // no files, as from v0.3.9 or earlier) gets its image and link.
         expect(Object.fromEntries(recorded.updateKeys)).toEqual({
             mail_messages: [['cid_map'], ['attachments+', 'has_attachments'], ['cid_map']],
         })

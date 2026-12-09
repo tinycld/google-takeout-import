@@ -153,8 +153,9 @@ export interface FallbackCallbacks {
     expectedTotals?: Partial<Record<ImportService, number>>
     /**
      * True once the user cancels. The run then stops reading at the next
-     * entry, 1 MB chunk of any entry, or mbox message, and calls neither
-     * onDone nor onError.
+     * entry, decompressed chunk of any entry, or mbox message, and calls
+     * neither onDone nor onError. A chunk is the output of one read of at
+     * most 1 MB of compressed data, so it can be many MB of text.
      */
     cancelSignal?: () => boolean
     /** Override the total-uncompressed-size ceiling. Test seam. */

@@ -32,7 +32,7 @@ Keep the tab or app open until you see **Import complete**. The import runs in y
 
 An item that fails to import does not stop the import. The row shows *N items failed — show details*; click it to see what went wrong for the first 20 items. The list also names everything in the export that could not be read — for example a calendar event with no start time, an empty contact card, or a mail attachment that could not be decoded (the message itself still imports). A message keeps every part it has: images placed inside the body show in their place, and other parts that are not text, such as a calendar invitation, become attachments. A message can hold up to 20 attachments of up to 25 MB each; an attachment over these limits is left out and named in this list.
 
-Click **Cancel import** to stop early. The import stops when it finishes the item it is writing, or the 1 MB piece of a file it is reading, and the button reads **Canceling…** only for that short time. Everything imported up to that point stays in TinyCld, and the screen then returns to the service list so you can start again later. A second run picks up where the first left off because already-imported items are skipped.
+Click **Cancel import** to stop early. The import stops when it finishes the item it is writing, or the piece of a file it is reading. The button reads **Canceling…** until then. This is usually short, but a large Drive file can take longer. Everything imported up to that point stays in TinyCld, and the screen then returns to the service list so you can start again later. A second run picks up where the first left off because already-imported items are skipped.
 
 ## When it finishes
 

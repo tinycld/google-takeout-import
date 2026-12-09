@@ -209,7 +209,7 @@ describe('inline images', () => {
         expect(messageUpdates(updates)).toEqual([])
     })
 
-    // Versions before 0.4 dropped inline images, so the stored row holds only
+    // v0.3.9 and earlier dropped inline images, so the stored row holds only
     // the other attachments and their positions do not line up.
     it('adds and links the inline images a row from an older version lacks', async () => {
         const { progress, updates } = await importRecord(mailRecord([image, plain]), {
@@ -357,7 +357,10 @@ describe('inline images', () => {
 
 describe('thread snippet', () => {
     // The thread is started by its later message, so the earliest one sets
-    // the thread snippet with an update after its own row is created.
+    // the thread snippet with an update after its own row is created. Mail's
+    // server keeps the snippet server-owned and accepts this write only to
+    // fill an empty one (mail/server/thread_owned_fields.go): the fake pb
+    // here cannot show that, mail's Go test does.
     function laterThenEarliest(): ParsedMailMessageRecord[] {
         const earliest = mailRecord()
         const later: ParsedMailMessageRecord = {

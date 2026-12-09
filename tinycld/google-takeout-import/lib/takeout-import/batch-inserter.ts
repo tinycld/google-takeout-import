@@ -643,7 +643,7 @@ export function createBatchInserter({
         return withRetry(() => pb.collection('mail_messages').create<StoredMessage>(formData))
     }
 
-    // A found row may lack inline images (versions before 0.4 dropped them)
+    // A found row may lack inline images (v0.3.9 and earlier dropped them)
     // or their links (a failed cid_map write): add and link what is missing.
     //
     // Some problems cannot be fixed by a later run: an image whose name
@@ -770,7 +770,7 @@ function inlineImageMapByPosition(
 }
 
 // The same as above for a row an earlier run made. That row can lack files:
-// versions before 0.4 dropped inline images, so positions do not line up and
+// v0.3.9 and earlier dropped inline images, so positions do not line up and
 // files are matched by name. Files of one name pair in order only when the
 // row holds as many of them as the message has. An inline image with no
 // stored file of its name is `missing`. One whose name is `ambiguous` is

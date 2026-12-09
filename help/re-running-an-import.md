@@ -20,7 +20,12 @@ A match counts as **skipped** on the progress card and in the completion summary
 
 ## Skipped means unchanged
 
-A skipped item is **left exactly as it is** in TinyCld. If you edited an imported contact, moved a Drive file, or changed an event after the first import, a re-run does not overwrite your changes — and it also does not pick up changes made on the Google side since. The importer adds what is new; it never updates. There are two exceptions. If a message was imported without the images placed inside its body — by an older version of the importer, or when the failed items list said *Inline images could not be linked* or *could not be added* — a re-run adds and links those images so they show in its body. Two problems cannot be fixed by running the import again, and each is named in the failed items list only once, on the first re-run that meets it:
+A skipped item is **left exactly as it is** in TinyCld. If you edited an imported contact, moved a Drive file, or changed an event after the first import, a re-run does not overwrite your changes — and it also does not pick up changes made on the Google side since. The importer adds what is new; it never updates. There are two exceptions:
+
+- **Conversation summary.** If a conversation has no summary line in the message list, the importer sets it from the conversation's first message. This occurs when that message is imported, or on a re-run that finds that message already imported.
+- **Images in a message body.** If a message was imported without the images placed inside its body — by version 0.3.9 or earlier of the importer, or when the failed items list said *Inline images could not be linked* or *could not be added* — a re-run adds and links those images so they show in its body. The re-run adds the images to the message's attachments.
+
+Two image problems cannot be fixed by running the import again, and each is named in the failed items list only once, on the first re-run that meets it:
 
 - A message holds at most 20 attachments. An image that does not fit in a message that already has 20 is left out.
 - An image with the same file name as another file that the earlier import stored for the message is left out, because the importer cannot tell which stored file is the image.
