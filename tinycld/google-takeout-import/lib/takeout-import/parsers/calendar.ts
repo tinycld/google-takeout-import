@@ -65,6 +65,20 @@ export function countCalendarEntry(path: string, data: Uint8Array): number {
     return (calendar?.events.length ?? 0) + failures.length
 }
 
+// The calendar app stores an all-day event's end as its LAST day, but
+// iCalendar's DTEND is the day after, so one day comes off. A DATE value with
+// no zone converts to local midnight, the same way the app stores all-day
+// dates. The end never goes before the start (RFC 5545: an all-day event
+// with no DTEND lasts one day).
+function eventEnd(dtstart: ICAL.Time, dtend: ICAL.Time | null): string {
+    if (!dtend) return dtstart.toJSDate().toISOString()
+    if (!dtstart.isDate) return dtend.toJSDate().toISOString()
+    const lastDay = dtend.clone()
+    lastDay.adjust(-1, 0, 0, 0)
+    const end = lastDay.compare(dtstart) < 0 ? dtstart : lastDay
+    return end.toJSDate().toISOString()
+}
+
 function parseEvent(
     vevent: ICAL.Component,
     calendarName: string,
@@ -101,7 +115,7 @@ function parseEvent(
 
     const allDay = dtstart.isDate
     const start = dtstart.toJSDate().toISOString()
-    const end = dtend ? dtend.toJSDate().toISOString() : start
+    const end = eventEnd(dtstart, dtend)
 
     // Attendees
     const guests: EventGuest[] = []
