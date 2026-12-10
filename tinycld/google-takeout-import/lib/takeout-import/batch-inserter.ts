@@ -21,6 +21,7 @@ import type {
     ParsedRecord,
     ParsedUnreadable,
 } from './types'
+import { createUploadStaging, type UploadStaging } from './upload-staging'
 
 // Mirrors calendar's DEFAULT_CALENDAR_COLOR: calendars store a raw hex, and a
 // legacy palette name such as 'blue' renders as this default anyway. Takeout's
@@ -355,9 +356,7 @@ export function createBatchInserter({
         }
 
         const itemId = newRecordId()
-        const blob = new Blob([file.bytes], { type: file.mime_type })
-        const fileObj = new File([blob], file.name, { type: file.mime_type })
-
+        const staging = createUploadStaging()
         const formData = new FormData()
         formData.append('id', itemId)
         formData.append('name', file.name)
@@ -366,10 +365,14 @@ export function createBatchInserter({
         formData.append('parent', parentId)
         formData.append('created_by', userId)
         formData.append('size', String(file.size))
-        formData.append('file', fileObj)
         formData.append('description', '')
 
-        await withRetry(() => pb.collection('drive_items').create(formData))
+        try {
+            formData.append('file', staging.file(file.bytes, file.name, file.mime_type))
+            await withRetry(() => pb.collection('drive_items').create(formData))
+        } finally {
+            staging.remove()
+        }
         return 'imported'
     }
 
@@ -638,9 +641,17 @@ export function createBatchInserter({
         })
         formData.append('body_html', htmlBlob)
 
-        for (const att of msg.attachments) formData.append('attachments', attachmentFile(att))
-
-        return withRetry(() => pb.collection('mail_messages').create<StoredMessage>(formData))
+        const staging = createUploadStaging()
+        try {
+            for (const att of msg.attachments) {
+                formData.append('attachments', attachmentFile(staging, att))
+            }
+            return await withRetry(() =>
+                pb.collection('mail_messages').create<StoredMessage>(formData)
+            )
+        } finally {
+            staging.remove()
+        }
     }
 
     // A found row may lack inline images (v0.3.9 and earlier dropped them)
@@ -692,9 +703,10 @@ export function createBatchInserter({
 
         const formData = new FormData()
         formData.append('has_attachments', 'true')
-        for (const att of toAdd) formData.append('attachments+', attachmentFile(att))
+        const staging = createUploadStaging()
         let updated: StoredMessage
         try {
+            for (const att of toAdd) formData.append('attachments+', attachmentFile(staging, att))
             updated = await withRetry(() =>
                 pb.collection('mail_messages').update<StoredMessage>(existing.id, formData)
             )
@@ -704,6 +716,8 @@ export function createBatchInserter({
                 `"${subject}": Inline images could not be added (${describeFailure(err)}); run the import again to add them`
             )
             return {}
+        } finally {
+            staging.remove()
         }
         // PocketBase appends the new files after the row's own.
         const names = updated.attachments?.slice(storedCount) ?? []
@@ -743,9 +757,8 @@ interface StoredMessage {
     cid_map?: Record<string, string> | null
 }
 
-function attachmentFile(att: ParsedAttachment): File {
-    const blob = new Blob([att.bytes], { type: att.mime_type })
-    return new File([blob], att.filename, { type: att.mime_type })
+function attachmentFile(staging: UploadStaging, att: ParsedAttachment) {
+    return staging.file(att.bytes, att.filename, att.mime_type)
 }
 
 type CidMap = Record<string, string>
